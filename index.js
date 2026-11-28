@@ -1,0 +1,183 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+// Neon pulls env vars into .env.local (see `neon deploy` / `neon env pull`).
+// dotenv's default only loads .env, so load .env.local first, then .env
+// as a fallback. Neither file overrides vars already in the environment.
+dotenv.config({ path: '.env.local' });
+dotenv.config();
+import express from 'express';
+import cors from 'cors';
+import { neon } from '@neondatabase/serverless';
+
+if (!process.env.DATABASE_URL) {
+  console.error('DATABASE_URL is not set. Run `npx neon@latest deploy` to pull it into .env.local, or set it in .env');
+  process.exit(1);
+}
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Simple web UI for the inventory API (public/index.html)
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Initialize Neon HTTP SQL client
+const sql = neon(process.env.DATABASE_URL);
+
+// 1. GET /api/inventory — Load all products with their marketplace statuses
+app.get('/api/inventory', async (req, res) => {
+  try {
+    const rows = await sql`
+      SELECT 
+        p.*,
+        COALESCE(
+          json_agg(
+            json_build_object(
+              'platform', ml.platform,
+              'status', ml.status,
+              'external_listing_id', ml.external_listing_id,
+              'listed_price', ml.listed_price,
+              'whatnot_show_queue', ml.whatnot_show_queue
+            )
+          ) FILTER (WHERE ml.id IS NOT NULL),
+          '[]'
+        ) AS listings
+      FROM products p
+      LEFT JOIN marketplace_listings ml ON p.id = ml.product_id
+      GROUP BY p.id
+      ORDER BY p.created_at DESC;
+    `;
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. POST /api/inventory — Add a new item (supports barcode/SKU & AI copy)
+app.post('/api/inventory', async (req, res) => {
+  const { sku, barcode, title, category, condition, cost_basis, list_price, quantity, ai_copy } = req.body;
+  try {
+    const [product] = await sql`
+      INSERT INTO products (sku, barcode, title, category, condition, cost_basis, list_price, quantity, ai_copy)
+      VALUES (${sku}, ${barcode || null}, ${title}, ${category}, ${condition || 'New'}, ${cost_basis || 0}, ${list_price}, ${quantity || 1}, ${JSON.stringify(ai_copy || {})})
+      RETURNING *;
+    `;
+    res.status(201).json(product);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// 3. PATCH /api/inventory/:id/stock — Quick +/- stock adjustment
+app.patch('/api/inventory/:id/stock', async (req, res) => {
+  const { id } = req.params;
+  const { delta } = req.body; // e.g., +1 or -1
+  try {
+    const [updated] = await sql`
+      UPDATE products
+      SET quantity = GREATEST(0, quantity + ${delta}), updated_at = NOW()
+      WHERE id = ${id}
+      RETURNING *;
+    `;
+    if (!updated) return res.status(404).json({ error: 'Product not found' });
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. POST /api/listings/publish — Publish or update a marketplace listing
+app.post('/api/listings/publish', async (req, res) => {
+  const { product_id, platform, listed_price, whatnot_show_queue } = req.body;
+  try {
+    // Phase 3 hook: Replace with real eBay REST API or Whatnot Seller API call
+    const externalId = `${platform.toUpperCase()}-${Date.now()}`;
+
+    const [listing] = await sql`
+      INSERT INTO marketplace_listings (product_id, platform, external_listing_id, status, listed_price, whatnot_show_queue, last_synced_at)
+      VALUES (${product_id}, ${platform}, ${externalId}, 'active', ${listed_price}, ${Boolean(whatnot_show_queue)}, NOW())
+      ON CONFLICT (product_id, platform)
+      DO UPDATE SET 
+        status = 'active',
+        listed_price = EXCLUDED.listed_price,
+        whatnot_show_queue = EXCLUDED.whatnot_show_queue,
+        last_synced_at = NOW()
+      RETURNING *;
+    `;
+
+    await sql`
+      INSERT INTO sync_logs (product_id, platform, action, status, details)
+      VALUES (${product_id}, ${platform}, 'PUBLISH', 'success', ${`Published listing ${externalId} at $${listed_price}`});
+    `;
+
+    res.json(listing);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. POST /api/sales — Record a sale & auto-delist when stock hits 0
+app.post('/api/sales', async (req, res) => {
+  const { product_id, platform, quantity_sold = 1, sale_price } = req.body;
+  try {
+    // Atomic transaction: deduct stock and log the sale together
+    const [updatedProduct] = await sql.transaction([
+      sql`
+        UPDATE products
+        SET quantity = GREATEST(0, quantity - ${quantity_sold}), updated_at = NOW()
+        WHERE id = ${product_id}
+        RETURNING *;
+      `,
+      sql`
+        INSERT INTO sales (product_id, platform, quantity_sold, sale_price)
+        VALUES (${product_id}, ${platform}, ${quantity_sold}, ${sale_price});
+      `
+    ]);
+
+    const product = updatedProduct[0];
+    if (!product) return res.status(404).json({ error: 'Product not found' });
+
+    // If out of stock, end eBay/Whatnot listings and flag Mercari for manual delist
+    if (product.quantity === 0) {
+      await sql`
+        UPDATE marketplace_listings
+        SET status = CASE 
+          WHEN platform = 'mercari' THEN 'delist_needed'
+          ELSE 'ended'
+        END,
+        last_synced_at = NOW()
+        WHERE product_id = ${product_id} AND status = 'active';
+      `;
+
+      await sql`
+        INSERT INTO sync_logs (product_id, platform, action, status, details)
+        VALUES (${product_id}, 'all', 'AUTO_DELIST', 'success', 'Stock hit 0. Ended eBay/Whatnot and flagged Mercari for delisting.');
+      `;
+    }
+
+    res.json({ product, auto_delisted: product.quantity === 0 });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. GET /api/logs — Fetch recent sync events for the Sync Log drawer
+app.get('/api/logs', async (req, res) => {
+  try {
+    const logs = await sql`
+      SELECT sl.*, p.sku, p.title
+      FROM sync_logs sl
+      LEFT JOIN products p ON sl.product_id = p.id
+      ORDER BY sl.created_at DESC
+      LIMIT 50;
+    `;
+    res.json(logs);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`OmniStock API running on http://localhost:${PORT}`));
