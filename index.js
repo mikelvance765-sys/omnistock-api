@@ -182,9 +182,81 @@ app.get('/api/logs', async (req, res) => {
 
 // 7. POST /api/analyze-photo — AI vision: identify a photographed item and
 // suggest title, category, description and list price for Quick Add.
-// Uses OpenAI vision (gpt-4o-mini) when OPENAI_API_KEY is set in .env.local
-// or .env. The photo itself is NOT stored in the database — only the
+// Provider: Gemini first (GEMINI_API_KEY, model GEMINI_MODEL or
+// 'gemini-3.5-flash'), with OpenAI (OPENAI_API_KEY, gpt-4o-mini) as a
+// fallback. The photo itself is NOT stored in the database — only the
 // auto-filled fields the user saves via POST /api/inventory.
+async function analyzeWithGemini(image, mime, base64) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  // Default verified live with this key: gemini-flash-latest hung, and
+  // gemini-2.5-flash / gemini-3.8-flash timed out or 404'd for new users.
+  // gemini-3.5-flash answered in ~3s. Override with GEMINI_MODEL if needed.
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  let upstream;
+  try {
+    upstream = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: 'You identify products for resale inventory, often fishing tackle. Reply with JSON only, no other text.' }] },
+          contents: [{ parts: [
+            { text: 'Identify this product from the photo. Return JSON with: "title" (a clear resale listing title, including brand/model if visible), "category" (e.g. "Fishing Lures", "Fishing Reels", "Tackle Boxes"), "description" (2-3 sentence listing description for a buyer), "suggested_list_price" (a realistic USD resale price as a number, or null if you cannot judge it). If you cannot identify it, set title to "Unknown item" and describe what you can see.' },
+            { inlineData: { mimeType: mime, data: base64 } },
+          ] }],
+          // 2048, not 500: Gemini 3.5 spends output tokens on internal
+          // thinking first, and 500 cut the answer off mid-title
+          // (finishReason MAX_TOKENS, only ~20 answer tokens produced).
+          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 2048, temperature: 0.2 },
+        }),
+      },
+    );
+  } finally { clearTimeout(timeout); }
+  if (!upstream.ok) {
+    const detail = await upstream.text().catch(() => '');
+    throw new Error(`Gemini returned ${upstream.status}. ${detail.slice(0, 200)}`);
+  }
+  const payload = await upstream.json();
+  const text = payload.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '{}';
+  return JSON.parse(text.replace(/```json|```/g, '').trim());
+}
+
+async function analyzeWithOpenAI(image) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  let upstream;
+  try {
+    upstream = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: 'gpt-4o-mini',
+        response_format: { type: 'json_object' },
+        max_tokens: 500,
+        messages: [
+          { role: 'system', content: 'You identify products for resale inventory, often fishing tackle. Reply with JSON only, no other text.' },
+          { role: 'user', content: [
+            { type: 'text', text: 'Identify this product from the photo. Return JSON with: "title" (a clear resale listing title, including brand/model if visible), "category" (e.g. "Fishing Lures", "Fishing Reels", "Tackle Boxes"), "description" (2-3 sentence listing description for a buyer), "suggested_list_price" (a realistic USD resale price as a number, or null if you cannot judge it). If you cannot identify it, set title to "Unknown item" and describe what you can see.' },
+            { type: 'image_url', image_url: { url: image } },
+          ] },
+        ],
+      }),
+    });
+  } finally { clearTimeout(timeout); }
+  if (!upstream.ok) {
+    const detail = await upstream.text().catch(() => '');
+    throw new Error(`OpenAI returned ${upstream.status}. ${detail.slice(0, 200)}`);
+  }
+  const payload = await upstream.json();
+  return JSON.parse((payload.choices?.[0]?.message?.content || '{}').replace(/```json|```/g, '').trim());
+}
+
 app.post('/api/analyze-photo', async (req, res) => {
   try {
     const { image } = req.body || {};
@@ -195,58 +267,41 @@ app.post('/api/analyze-photo', async (req, res) => {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
       return res.status(400).json({ error: `Unsupported image type ${mime}. Use a JPEG, PNG, or WebP photo.` });
     }
-    const approxBytes = Math.floor((image.length - image.indexOf(',') - 1) * 3 / 4);
+    const base64 = image.slice(image.indexOf(',') + 1);
+    const approxBytes = Math.floor(base64.length * 3 / 4);
     if (approxBytes > 8 * 1024 * 1024) {
       return res.status(413).json({ error: 'Photo is over 8 MB — take a smaller one.' });
     }
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
+    const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+    const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
+    if (!hasGemini && !hasOpenAI) {
       return res.status(501).json({
         code: 'AI_NOT_CONFIGURED',
-        error: 'AI vision is not configured yet. Add OPENAI_API_KEY to .env.local (get one at platform.openai.com/api-keys), restart the app, and try again. You can still add the item manually in the meantime.',
+        error: 'AI vision is not configured yet. Add GEMINI_API_KEY to .env.local (get one at Google AI Studio), restart the app, and try again. You can still add the item manually in the meantime.',
       });
     }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 45000);
-    let upstream;
-    try {
-      upstream = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          response_format: { type: 'json_object' },
-          max_tokens: 500,
-          messages: [
-            { role: 'system', content: 'You identify products for resale inventory, often fishing tackle. Reply with JSON only, no other text.' },
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: 'Identify this product from the photo. Return JSON with: "title" (a clear resale listing title, including brand/model if visible), "category" (e.g. "Fishing Lures", "Fishing Reels", "Tackle Boxes"), "description" (2-3 sentence listing description for a buyer), "suggested_list_price" (a realistic USD resale price as a number, or null if you cannot judge it). If you cannot identify it, set title to "Unknown item" and describe what you can see.' },
-                { type: 'image_url', image_url: { url: image } },
-              ],
-            },
-          ],
-        }),
-      });
-    } finally { clearTimeout(timeout); }
-    if (!upstream.ok) {
-      const detail = await upstream.text().catch(() => '');
-      return res.status(502).json({ error: `AI vision service returned ${upstream.status}. Check OPENAI_API_KEY and try again. ${detail.slice(0, 200)}` });
-    }
-    const payload = await upstream.json();
     let parsed;
     try {
-      parsed = JSON.parse((payload.choices?.[0]?.message?.content || '{}').replace(/```json|```/g, '').trim());
-    } catch {
-      return res.status(502).json({ error: 'AI vision returned a response I could not read. Try again or fill the fields manually.' });
+      parsed = hasGemini
+        ? await analyzeWithGemini(image, mime, base64)
+        : await analyzeWithOpenAI(image);
+    } catch (err) {
+      return res.status(502).json({ error: `AI vision failed: ${err.message}. Check the API key and try again, or fill the fields manually.` });
     }
     res.json({
       title: typeof parsed.title === 'string' ? parsed.title : 'Unknown item',
       category: typeof parsed.category === 'string' ? parsed.category : '',
       description: typeof parsed.description === 'string' ? parsed.description : '',
-      suggested_list_price: typeof parsed.suggested_list_price === 'number' ? parsed.suggested_list_price : null,
+      suggested_list_price: (() => {
+        const v = parsed.suggested_list_price;
+        if (typeof v === 'number') return v;
+        if (typeof v === 'string') {
+          const n = Number(v.replace(/[^0-9.]/g, ''));
+          return Number.isFinite(n) && n > 0 ? n : null;
+        }
+        return null;
+      })(),
+      provider: hasGemini ? 'gemini' : 'openai',
     });
   } catch (err) {
     res.status(502).json({ error: `AI vision failed: ${err.message}. Try again or fill the fields manually.` });
