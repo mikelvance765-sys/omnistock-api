@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OmniStock — Quick Add</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #f4f5f7; color: #1a1d21; }
+  header { background: #111827; color: #fff; padding: 14px 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  header h1 { margin: 0; font-size: 20px; }
+  header a { color: #bfdbfe; font-size: 14px; }
+  main { max-width: 640px; margin: 0 auto; padding: 14px; display: grid; gap: 14px; padding-bottom: 40px; }
+  section { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 16px; }
+  h2 { margin: 0 0 6px; font-size: 18px; }
+  p.hint { margin: 0 0 12px; color: #6b7280; font-size: 14px; }
+  label { display: grid; gap: 4px; font-size: 14px; color: #4b5563; margin-bottom: 10px; }
+  input, select, textarea, button { font: inherit; padding: 12px; border: 1px solid #d1d5db; border-radius: 10px; background: #fff; color: inherit; width: 100%; }
+  textarea { min-height: 72px; resize: vertical; }
+  button { background: #111827; color: #fff; border-color: #111827; cursor: pointer; font-weight: 600; }
+  button.secondary { background: #fff; color: #111827; }
+  button.danger { background: #991b1b; border-color: #991b1b; }
+  button:disabled { opacity: .55; cursor: wait; }
+  .btnrow { display: flex; gap: 10px; flex-wrap: wrap; }
+  .btnrow button { flex: 1; min-width: 140px; }
+  #status { min-height: 22px; font-size: 15px; color: #065f46; }
+  #status.error { color: #b91c1c; }
+  #reader { width: 100%; border-radius: 10px; overflow: hidden; background: #000; }
+  #reader video { width: 100% !important; }
+  #scan-result { margin-top: 10px; font-size: 16px; }
+  #scan-result strong { font-size: 20px; letter-spacing: 1px; }
+  #preview { max-width: 100%; border-radius: 10px; margin-top: 10px; display: none; }
+  .ai-box { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px; margin-top: 10px; font-size: 14px; display: none; }
+  .step { display: inline-block; background: #111827; color: #fff; border-radius: 999px; width: 24px; height: 24px; text-align: center; line-height: 24px; font-size: 14px; margin-right: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Quick Add</h1>
+  <a href="/">← Inventory</a>
+</header>
+<main>
+  <div id="status" role="status"></div>
+
+  <section>
+    <h2><span class="step">A</span> Barcode scanner</h2>
+    <p class="hint">Point your phone's camera at a UPC barcode. It fills in the barcode below — then finish the item in the form at the bottom.</p>
+    <div id="reader"></div>
+    <div class="btnrow" style="margin-top:12px">
+      <button id="start-scan" type="button">📷 Start scanner</button>
+      <button id="stop-scan" type="button" class="secondary" disabled>Stop scanner</button>
+    </div>
+    <div id="scan-result"></div>
+  </section>
+
+  <section>
+    <h2><span class="step">B</span> Photo + AI auto-fill</h2>
+    <p class="hint">Snap a photo of the item (a fishing lure, for example). The AI reads the photo and fills in the name, category, and listing description — you can edit anything before saving.</p>
+    <label>Photo
+      <input id="photo" type="file" accept="image/*" capture="environment">
+    </label>
+    <img id="preview" alt="Photo preview">
+    <div class="btnrow" style="margin-top:12px">
+      <button id="analyze" type="button" disabled>✨ Analyze photo with AI</button>
+    </div>
+    <div class="ai-box" id="ai-box"></div>
+  </section>
+
+  <section>
+    <h2>Item details</h2>
+    <form id="add-form">
+      <label>Title *<input name="title" required placeholder="e.g. Rapala X-Rap Jerkbait"></label>
+      <label>SKU<input name="sku" placeholder="e.g. LURE-001"></label>
+      <label>Barcode (UPC)<input name="barcode" id="barcode" inputmode="numeric" placeholder="Scanned or typed UPC"></label>
+      <label>Category<input name="category" id="category" placeholder="e.g. Fishing Lures"></label>
+      <label>Condition
+        <select name="condition">
+          <option>New</option><option>Like New</option><option>Used</option><option>For Parts</option>
+        </select>
+      </label>
+      <label>Cost basis ($)<input name="cost_basis" type="number" step="0.01" min="0" value="0"></label>
+      <label>List price ($)<input name="list_price" id="list_price" type="number" step="0.01" min="0" placeholder="0.00"></label>
+      <label>Quantity<input name="quantity" type="number" min="0" step="1" value="1"></label>
+      <label>Listing description<textarea name="description" id="description" placeholder="AI-filled description goes here, or write your own"></textarea></label>
+      <button type="submit" style="margin-top:4px">💾 Save to inventory</button>
+    </form>
+  </section>
+</main>
+
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const statusEl = $('#status');
+let photoDataUrl = null, scanner = null, scanning = false;
+
+function note(msg, isError = false) {
+  statusEl.textContent = msg;
+  statusEl.classList.toggle('error', isError);
+  if (!isError) setTimeout(() => { if (statusEl.textContent === msg) statusEl.textContent = ''; }, 5000);
+}
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---------- A: Barcode scanner ----------
+async function startScan() {
+  if (!window.Html5Qrcode) { note('Barcode library failed to load — check your connection and reload.', true); return; }
+  try {
+    scanner = new Html5Qrcode('reader');
+    $('#start-scan').disabled = true; $('#stop-scan').disabled = false;
+    note('Scanner on — point the camera at a barcode.');
+    await scanner.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 260, height: 160 }, formatsToSupport: [Html5QrcodeSupportedFormats.UPC_A, Html5QrcodeSupportedFormats.UPC_E, Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8, Html5QrcodeSupportedFormats.CODE_128] },
+      (code) => {
+        $('#barcode').value = code;
+        $('#scan-result').innerHTML = 'Scanned barcode: <strong>' + esc(code) + '</strong> — filled in below.';
+        note('Barcode ' + code + ' scanned. Finish the item and save it.');
+        if (navigator.vibrate) navigator.vibrate(80);
+        stopScan();
+      },
+      () => { /* ignore per-frame misses */ }
+    );
+    scanning = true;
+  } catch (e) {
+    note('Could not start the camera: ' + e.message + ' — allow camera access, or type the barcode instead.', true);
+    $('#start-scan').disabled = false; $('#stop-scan').disabled = true;
+  }
+}
+async function stopScan() {
+  if (scanner && scanning) { try { await scanner.stop(); await scanner.clear(); } catch {} scanning = false; }
+  $('#start-scan').disabled = false; $('#stop-scan').disabled = true;
+}
+$('#start-scan').addEventListener('click', startScan);
+$('#stop-scan').addEventListener('click', stopScan);
+
+// ---------- B: Photo + AI ----------
+$('#photo').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) { note('That file is not an image.', true); return; }
+  if (file.size > 8 * 1024 * 1024) { note('Photo is over 8 MB — pick a smaller one.', true); return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    photoDataUrl = reader.result;
+    const img = $('#preview'); img.src = photoDataUrl; img.style.display = 'block';
+    $('#analyze').disabled = false;
+    note('Photo ready — tap “Analyze photo with AI”.');
+  };
+  reader.readAsDataURL(file);
+});
+$('#analyze').addEventListener('click', async () => {
+  if (!photoDataUrl) return;
+  const btn = $('#analyze'); btn.disabled = true; btn.textContent = 'Analyzing…';
+  try {
+    const res = await fetch('/api/analyze-photo', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: photoDataUrl }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('Analysis failed: ' + res.status));
+    // Auto-fill, keeping anything the user already typed
+    const form = $('#add-form');
+    if (data.title && !form.title.value) form.title.value = data.title;
+    if (data.category && !form.category.value) form.category.value = data.category;
+    if (data.description) $('#description').value = data.description;
+    if (data.suggested_list_price && !form.list_price.value) form.list_price.value = data.suggested_list_price;
+    $('#ai-box').style.display = 'block';
+    $('#ai-box').innerHTML = '<strong>AI suggestion</strong><br>Title: ' + esc(data.title || '—') + '<br>Category: ' + esc(data.category || '—') + '<br>' + esc(data.description || '');
+    note('AI filled in the name, category, and description — check them, then save.');
+  } catch (e) {
+    note(e.message, true);
+  } finally { btn.disabled = false; btn.textContent = '✨ Analyze photo with AI'; }
+});
+
+// ---------- Save ----------
+$('#add-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = {
+    title: f.get('title'), sku: f.get('sku') || null, barcode: f.get('barcode') || null,
+    category: f.get('category') || null, condition: f.get('condition'),
+    cost_basis: Number(f.get('cost_basis') || 0),
+    list_price: f.get('list_price') ? Number(f.get('list_price')) : null,
+    quantity: Number(f.get('quantity') || 1),
+    ai_copy: { description: f.get('description') || '' },
+  };
+  const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+  try {
+    const res = await fetch('/api/inventory', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('Save failed: ' + res.status));
+    note('Saved “' + data.title + '” to inventory (id ' + data.id + ').');
+    e.target.reset(); $('#preview').style.display = 'none'; $('#ai-box').style.display = 'none'; $('#scan-result').innerHTML = ''; photoDataUrl = null; $('#analyze').disabled = true;
+  } catch (err) { note(err.message, true); }
+  finally { btn.disabled = false; }
+});
+</script>
+</body>
+</html>
