@@ -5,8 +5,13 @@ services:
     plan: free
     buildCommand: npm ci
     startCommand: npm start
+    healthCheckPath: /
     envVars:
       - key: NODE_ENV
         value: production
-      # Set these in the Render dashboard (never commit secrets):
-      # DATABASE_URL (Neon pooled URL), GEMINI_API_KEY
+      # sync: false = Render prompts for the value during Blueprint setup.
+      # Never commit the actual secrets.
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
