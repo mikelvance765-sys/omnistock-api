@@ -147,6 +147,7 @@ function render() {
         <label>Qty sold<input class="sale-qty" type="number" min="1" step="1" value="1"></label>
         <label>Sale price ($)<input class="sale-price" type="number" step="0.01" min="0" value="${esc(p.list_price ?? '')}"></label>
         <button data-action="sale">Record sale</button>
+        <button class="secondary" data-action="delete">Delete item</button>
       </div>
     </article>`).join('');
 }
@@ -205,6 +206,11 @@ $('#inventory').addEventListener('click', async (e) => {
         sale_price: Number($('.sale-price', card).value || 0),
       })});
       note(r.auto_delisted ? 'Sale recorded — stock hit 0, listings auto-delisted.' : 'Sale recorded.');
+    } else if (btn.dataset.action === 'delete') {
+      const title = $('.title', card).textContent;
+      if (!confirm(`Delete "${title}"? Its listings and sales records go with it. This cannot be undone.`)) return;
+      await api(`/api/inventory/${id}`, { method: 'DELETE' });
+      note('Item deleted.');
     }
     await refreshAll();
   } catch (err) { note(err.message, true); }

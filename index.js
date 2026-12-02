@@ -89,6 +89,20 @@ app.patch('/api/inventory/:id/stock', async (req, res) => {
   }
 });
 
+// 3b. DELETE /api/inventory/:id — Remove a product (listings and sales cascade)
+app.delete('/api/inventory/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const [deleted] = await sql`
+      DELETE FROM products WHERE id = ${id} RETURNING id, sku, title;
+    `;
+    if (!deleted) return res.status(404).json({ error: 'Product not found' });
+    res.json({ deleted });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 4. POST /api/listings/publish — Publish or update a marketplace listing
 app.post('/api/listings/publish', async (req, res) => {
   const { product_id, platform, listed_price, whatnot_show_queue } = req.body;
