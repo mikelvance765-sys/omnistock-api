@@ -7,7 +7,7 @@ import dotenv from 'dotenv';
 dotenv.config({ path: '.env.local' });
 dotenv.config();
 import express from 'express';
-import cors from 'cors';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { neon } from '@neondatabase/serverless';
 
 if (!process.env.DATABASE_URL) {
@@ -15,9 +15,92 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
+// Password gate. On localhost this app is private by location, but on a
+// public host (Render) anyone who finds the URL could otherwise add,
+// delete, or sell inventory and burn the Gemini quota. Set APP_PASSWORD
+// on the host: the browser then asks for it once (any username works;
+// the password is the secret) and remembers it. In production the app
+// refuses to start without it, so an open deploy can't happen by
+// accident. Locally, with no APP_PASSWORD set, it stays open as before.
+const APP_PASSWORD = process.env.APP_PASSWORD || '';
+if (!APP_PASSWORD && process.env.NODE_ENV === 'production') {
+  console.error('APP_PASSWORD is not set. Refusing to start in production without a password — set APP_PASSWORD in the host environment.');
+  process.exit(1);
+}
+if (!APP_PASSWORD) {
+  console.warn('APP_PASSWORD is not set — running open (fine on localhost, never on a public host).');
+}
+
+function passwordMatches(candidate) {
+  const a = createHash('sha256').update(String(candidate)).digest();
+  const b = createHash('sha256').update(APP_PASSWORD).digest();
+  return timingSafeEqual(a, b);
+}
+
+// Best-effort brute-force throttle: 10 failed logins per address per
+// 10 minutes, then 429 until the window passes.
+const failedLogins = new Map();
+function loginKey(req) {
+  const fwd = (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket.remoteAddress || 'unknown';
+}
+function throttled(req) {
+  const rec = failedLogins.get(loginKey(req));
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > 10 * 60 * 1000) {
+    failedLogins.delete(loginKey(req));
+    return false;
+  }
+  return rec.count >= 10;
+}
+function noteFailedLogin(req) {
+  const key = loginKey(req);
+  const rec = failedLogins.get(key);
+  if (!rec || Date.now() - rec.firstAt > 10 * 60 * 1000) {
+    failedLogins.set(key, { count: 1, firstAt: Date.now() });
+  } else {
+    rec.count += 1;
+  }
+}
+
 const app = express();
-app.use(cors());
+// No CORS middleware: the UI is same-origin and scripts call server-side,
+// so cross-origin browser access is not needed.
 app.use(express.json({ limit: '10mb' }));
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  });
+  next();
+});
+
+// Unauthenticated health check for the host (Render healthCheckPath).
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+
+if (APP_PASSWORD) {
+  app.use((req, res, next) => {
+    if (throttled(req)) {
+      return res.status(429).json({ error: 'Too many failed logins. Try again in a few minutes.' });
+    }
+    const header = req.headers.authorization || '';
+    const [scheme, encoded] = header.split(' ');
+    let ok = false;
+    if (scheme === 'Basic' && encoded) {
+      const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+      const password = decoded.slice(decoded.indexOf(':') + 1);
+      ok = passwordMatches(password);
+    }
+    if (ok) {
+      failedLogins.delete(loginKey(req));
+      return next();
+    }
+    noteFailedLogin(req);
+    res.set('WWW-Authenticate', 'Basic realm="OmniStock", charset="UTF-8"');
+    return res.status(401).json({ error: 'Password required.' });
+  });
+}
 
 // Simple web UI for the inventory API (public/index.html)
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

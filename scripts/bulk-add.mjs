@@ -22,6 +22,11 @@
 import { readFile } from 'node:fs/promises';
 
 const base = process.env.OMNISTOCK_URL || 'http://localhost:3000';
+// If the target server has a password gate (APP_PASSWORD on the host),
+// send it as Basic auth. Locally this is normally unset.
+const authHeaders = process.env.APP_PASSWORD
+  ? { Authorization: `Basic ${Buffer.from(`omnistock:${process.env.APP_PASSWORD}`).toString('base64')}` }
+  : {};
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const file = args.find((a) => !a.startsWith('--'));
@@ -73,7 +78,7 @@ for (const [i, item] of items.entries()) {
   try {
     const res = await fetch(`${base}/api/inventory`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         sku: item.sku || null,
         barcode: item.barcode || null,
@@ -97,7 +102,7 @@ for (const [i, item] of items.entries()) {
 }
 
 try {
-  const res = await fetch(`${base}/api/inventory`);
+  const res = await fetch(`${base}/api/inventory`, { headers: authHeaders });
   const all = await res.json();
   console.log(`Done: ${added}/${items.length} added. Inventory now holds ${all.length} product(s).`);
 } catch {

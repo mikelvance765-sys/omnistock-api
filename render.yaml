@@ -5,7 +5,7 @@ services:
     plan: free
     buildCommand: npm ci
     startCommand: npm start
-    healthCheckPath: /
+    healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
@@ -14,4 +14,8 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      # Password the phone browser will ask for once. The app refuses to
+      # start in production without it, so the public URL is never open.
+      - key: APP_PASSWORD
         sync: false
