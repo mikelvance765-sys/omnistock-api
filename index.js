@@ -87,7 +87,9 @@ if (APP_PASSWORD) {
     const header = req.headers.authorization || '';
     const [scheme, encoded] = header.split(' ');
     let ok = false;
+    let attempted = false;
     if (scheme === 'Basic' && encoded) {
+      attempted = true;
       const decoded = Buffer.from(encoded, 'base64').toString('utf8');
       const password = decoded.slice(decoded.indexOf(':') + 1);
       ok = passwordMatches(password);
@@ -96,7 +98,11 @@ if (APP_PASSWORD) {
       failedLogins.delete(loginKey(req));
       return next();
     }
-    noteFailedLogin(req);
+    // Only count actual password attempts toward the throttle. A first
+    // visit (and the favicon/static requests around it) arrives with no
+    // Authorization header at all; counting those could lock the owner
+    // out before they ever type the password.
+    if (attempted) noteFailedLogin(req);
     res.set('WWW-Authenticate', 'Basic realm="OmniStock", charset="UTF-8"');
     return res.status(401).json({ error: 'Password required.' });
   });

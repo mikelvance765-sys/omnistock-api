@@ -103,7 +103,7 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 
 // ---------- A: Barcode scanner ----------
 async function startScan() {
-  if (!window.Html5Qrcode) { note('Barcode library failed to load — check your connection and reload.', true); return; }
+  if (!window.Html5Qrcode) { note('Barcode library failed to load — reload to retry the scanner, or just type the barcode in the form below. Photo AI-fill still works.', true); return; }
   try {
     scanner = new Html5Qrcode('reader');
     $('#start-scan').disabled = true; $('#stop-scan').disabled = false;
@@ -134,11 +134,45 @@ $('#start-scan').addEventListener('click', startScan);
 $('#stop-scan').addEventListener('click', stopScan);
 
 // ---------- B: Photo + AI ----------
-$('#photo').addEventListener('change', (e) => {
+// Phone photos are often 3–12 MB; sent raw as a data URL they can exceed
+// the server's 10 MB JSON limit and upload slowly on mobile data. Shrink
+// to a max 1600px JPEG in the browser first — plenty for AI identification
+// — and fall back to the original file if anything goes wrong.
+function shrinkPhoto(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+        if (scale === 1 && file.size <= 2 * 1024 * 1024) { URL.revokeObjectURL(url); resolve(null); return; }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      } catch { URL.revokeObjectURL(url); resolve(null); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    img.src = url;
+  });
+}
+$('#photo').addEventListener('change', async (e) => {
   const file = e.target.files && e.target.files[0];
   if (!file) return;
   if (!file.type.startsWith('image/')) { note('That file is not an image.', true); return; }
-  if (file.size > 8 * 1024 * 1024) { note('Photo is over 8 MB — pick a smaller one.', true); return; }
+  if (file.size > 25 * 1024 * 1024) { note('Photo is over 25 MB — pick a smaller one.', true); return; }
+  note('Preparing photo…');
+  const shrunk = await shrinkPhoto(file);
+  if (shrunk) {
+    photoDataUrl = shrunk;
+    const img = $('#preview'); img.src = photoDataUrl; img.style.display = 'block';
+    $('#analyze').disabled = false;
+    note('Photo ready — tap “Analyze photo with AI”.');
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     photoDataUrl = reader.result;
