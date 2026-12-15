@@ -45,7 +45,7 @@
 
   <section>
     <h2><span class="step">A</span> Barcode scanner</h2>
-    <p class="hint">Point your phone's camera at a UPC barcode. It fills in the barcode below — then finish the item in the form at the bottom.</p>
+    <p class="hint">Point your phone's camera at a UPC barcode. It looks the product up and fills in the name, category, and description — you just add the price and quantity.</p>
     <div id="reader"></div>
     <div class="btnrow" style="margin-top:12px">
       <button id="start-scan" type="button">📷 Start scanner</button>
@@ -113,10 +113,10 @@ async function startScan() {
       { fps: 10, qrbox: { width: 260, height: 160 }, formatsToSupport: [Html5QrcodeSupportedFormats.UPC_A, Html5QrcodeSupportedFormats.UPC_E, Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8, Html5QrcodeSupportedFormats.CODE_128] },
       (code) => {
         $('#barcode').value = code;
-        $('#scan-result').innerHTML = 'Scanned barcode: <strong>' + esc(code) + '</strong> — filled in below.';
-        note('Barcode ' + code + ' scanned. Finish the item and save it.');
+        $('#scan-result').innerHTML = 'Scanned barcode: <strong>' + esc(code) + '</strong> — looking it up…';
         if (navigator.vibrate) navigator.vibrate(80);
         stopScan();
+        lookupBarcode(code);
       },
       () => { /* ignore per-frame misses */ }
     );
@@ -132,6 +132,39 @@ async function stopScan() {
 }
 $('#start-scan').addEventListener('click', startScan);
 $('#stop-scan').addEventListener('click', stopScan);
+
+// ---------- Barcode auto-fill ----------
+// After a scan (or a typed barcode), look the product up and fill title,
+// category, and description. Price and quantity are left for the user.
+async function lookupBarcode(code) {
+  note('Looking up barcode ' + code + '…');
+  try {
+    const res = await fetch('/api/lookup-barcode', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('Lookup failed: ' + res.status));
+    if (!data.found) {
+      $('#scan-result').innerHTML = 'Scanned barcode: <strong>' + esc(code) + '</strong> — not in the product databases. Fill the form in below, or use the photo AI-fill.';
+      note('Barcode not found in the databases — fill the item in below.', true);
+      return;
+    }
+    const form = $('#add-form');
+    if (data.title) form.title.value = data.title;
+    if (data.category) form.category.value = data.category;
+    if (data.description) $('#description').value = data.description;
+    $('#scan-result').innerHTML = 'Found: <strong>' + esc(data.title) + '</strong> — filled in below. Just add price and quantity.';
+    note('Auto-filled “' + data.title + '” — add price and quantity, then save.');
+    form.list_price.focus();
+  } catch (e) {
+    note(e.message + ' Fill the item in below.', true);
+  }
+}
+$('#barcode').addEventListener('change', (e) => {
+  const code = e.target.value.replace(/[^0-9]/g, '');
+  if (code.length >= 8 && !$('#add-form').title.value) lookupBarcode(code);
+});
 
 // ---------- B: Photo + AI ----------
 // Phone photos are often 3–12 MB; sent raw as a data URL they can exceed

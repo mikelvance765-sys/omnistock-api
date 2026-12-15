@@ -411,5 +411,67 @@ app.post('/api/analyze-photo', async (req, res) => {
   }
 });
 
+// 8. POST /api/lookup-barcode — Look up a scanned UPC/EAN in free product
+// databases so Quick Add can auto-fill title/category/description; the
+// user only adds price and quantity. Sources, in order: UPCitemdb (trial
+// endpoint, no key), Open Food Facts, Open Products Facts. Returns
+// { found: false } when no database knows the code.
+async function fetchJson(url, ms = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'OmniStock/1.0 (personal inventory app)' },
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.post('/api/lookup-barcode', async (req, res) => {
+  const code = String(req.body?.code || '').replace(/[^0-9]/g, '');
+  if (code.length < 8 || code.length > 14) {
+    return res.status(400).json({ error: 'Send a barcode of 8–14 digits.' });
+  }
+
+  // UPCitemdb trial endpoint: broad retail coverage, no key required.
+  const upc = await fetchJson(`https://api.upcitemdb.com/prod/trial/lookup?upc=${code}`);
+  const item = upc?.items?.[0];
+  if (item?.title) {
+    const description = [item.description, item.brand ? `Brand: ${item.brand}` : '']
+      .filter(Boolean).join('\n');
+    return res.json({
+      found: true, source: 'upcitemdb',
+      title: item.title, brand: item.brand || '',
+      category: item.category || '', description,
+    });
+  }
+
+  // Open Food Facts / Open Products Facts: free, keyless, community data.
+  for (const host of ['world.openfoodfacts.org', 'world.openproductsfacts.org']) {
+    const data = await fetchJson(`https://${host}/api/v2/product/${code}.json`);
+    const p = data?.product;
+    const title = p?.product_name || p?.generic_name;
+    if (data?.status === 1 && title) {
+      const brand = (p.brands || '').split(',')[0].trim();
+      const category = (p.categories || '').split(',').pop()?.trim() || '';
+      const description = [p.generic_name, brand ? `Brand: ${brand}` : '']
+        .filter(Boolean).join('\n');
+      return res.json({
+        found: true, source: host,
+        title: brand && !title.toLowerCase().includes(brand.toLowerCase()) ? `${brand} ${title}` : title,
+        brand, category, description,
+      });
+    }
+  }
+
+  res.json({ found: false, code });
+});
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`OmniStock API running on http://localhost:${PORT}`));
