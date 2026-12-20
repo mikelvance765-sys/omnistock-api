@@ -283,6 +283,77 @@ app.get('/api/logs', async (req, res) => {
   }
 });
 
+// 6b. POST /api/sync/inventory — Set a product's quantity by SKU and log a
+// sync event for each marketplace listing it has. Adapted from the Gemini
+// sync snippet the user supplied 2026-12-20, fitted to the real schema
+// (products + marketplace_listings + sync_logs). Note: no live eBay/Mercari
+// API is connected yet, so this records the sync intent in sync_logs and
+// stamps last_synced_at; it does not push quantities to the marketplaces.
+app.post('/api/sync/inventory', async (req, res) => {
+  const { sku, quantity, source = 'manual' } = req.body || {};
+  if (!sku || typeof quantity !== 'number' || !Number.isInteger(quantity) || quantity < 0) {
+    return res.status(400).json({ error: 'A valid SKU and non-negative whole-number quantity are required.' });
+  }
+  try {
+    const [item] = await sql`
+      UPDATE products
+      SET quantity = ${quantity}, updated_at = NOW()
+      WHERE sku = ${sku}
+      RETURNING id, sku, title, quantity;
+    `;
+    if (!item) return res.status(404).json({ error: `Item with SKU "${sku}" not found.` });
+
+    const listings = await sql`
+      SELECT platform, external_listing_id FROM marketplace_listings WHERE product_id = ${item.id};
+    `;
+    const results = [];
+    for (const listing of listings) {
+      await sql`
+        UPDATE marketplace_listings SET last_synced_at = NOW(), updated_at = NOW()
+        WHERE product_id = ${item.id} AND platform = ${listing.platform};
+      `;
+      await sql`
+        INSERT INTO sync_logs (product_id, platform, action, status, details)
+        VALUES (${item.id}, ${listing.platform}, 'SYNC_QUANTITY', 'recorded',
+                ${`Quantity set to ${quantity} via ${source}; marketplace push not connected yet`});
+      `;
+      results.push({ platform: listing.platform, listingId: listing.external_listing_id, syncedQuantity: quantity, status: 'recorded' });
+    }
+    if (listings.length === 0) {
+      await sql`
+        INSERT INTO sync_logs (product_id, platform, action, status, details)
+        VALUES (${item.id}, NULL, 'SYNC_QUANTITY', 'recorded',
+                ${`Quantity set to ${quantity} via ${source}; no marketplace listings`});
+      `;
+    }
+    res.json({ message: 'Inventory updated and sync recorded.', item, results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6c. GET /api/sync/status/:sku — Current quantity, listings, last sync event
+app.get('/api/sync/status/:sku', async (req, res) => {
+  const { sku } = req.params;
+  try {
+    const [item] = await sql`
+      SELECT id, sku, title, quantity, updated_at FROM products WHERE sku = ${sku};
+    `;
+    if (!item) return res.status(404).json({ error: `Item with SKU "${sku}" not found.` });
+    const listings = await sql`
+      SELECT platform, external_listing_id, status, last_synced_at
+      FROM marketplace_listings WHERE product_id = ${item.id};
+    `;
+    const [lastSync] = await sql`
+      SELECT platform, action, status, details, created_at FROM sync_logs
+      WHERE product_id = ${item.id} ORDER BY created_at DESC LIMIT 1;
+    `;
+    res.json({ item, listings, lastSync: lastSync || null });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 7. POST /api/analyze-photo — AI vision: identify a photographed item and
 // suggest title, category, description and list price for Quick Add.
 // Provider: Gemini first (GEMINI_API_KEY, model GEMINI_MODEL or
